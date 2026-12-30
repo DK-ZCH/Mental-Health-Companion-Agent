@@ -283,4 +283,77 @@ class UserContextAssemblerTest {
                 .contains(UserContextMarkerEscaper.ESCAPED_TEXT);
         assertThat(segment).endsWith(UserContextAssembler.SEGMENT_END);
     }
+
+    @Test
+    @DisplayName("A12b. Step 30：null 留言内容 / 已截断短文本 / null 预约字段 / 内部 load 身份守卫拒绝")
+    void nullAndTruncatedTextBranches() throws Exception {
+        stubAllEmpty();
+        when(appointments.getMyAppointments(any()))
+                .thenReturn(AppointmentToolResult.ok(List.of(
+                        new AppointmentToolResult.Item(null, null, null, null)), 1L));
+        when(messages.getMyMessages(any()))
+                .thenReturn(MessageToolResult.ok(List.of(
+                        new MessageToolResult.Item(null, false, null, false, null, null, null),
+                        new MessageToolResult.Item("短文本", true, null, false, "2026-11-01 08:00", null, null)), 2L));
+
+        String segment = assembler.buildSegment(STUDENT);
+        assertThat(segment).contains("短文本" + UserContextAssembler.TEXT_CLIPPED);
+        assertThat(segment).endsWith(UserContextAssembler.SEGMENT_END);
+
+        // 内部 load 的身份前置守卫：非法 ToolContext 直接抛专用异常（不被降级吞掉）
+        java.lang.reflect.Method load = UserContextAssembler.class.getDeclaredMethod(
+                "load", String.class, org.springframework.ai.chat.model.ToolContext.class,
+                List.class, java.util.function.Supplier.class);
+        load.setAccessible(true);
+        org.springframework.ai.chat.model.ToolContext bad = new org.springframework.ai.chat.model.ToolContext(
+                java.util.Map.of(AgentIdentity.CTX_USER_ID, 1, AgentIdentity.CTX_USER_TABLE, "counselor"));
+        assertThatThrownBy(() -> load.invoke(null, "source", bad, new java.util.ArrayList<>(),
+                (java.util.function.Supplier<Object>) () -> "x"))
+                .hasCauseInstanceOf(UserContextIdentityDeniedException.class);
+    }
+
+    @Test
+    @DisplayName("A13. Step 30：各分段 null/error 降级、留言时间/回复字段、错题空样例与超长样例分支")
+    void degradationAndRenderBranches() {
+        stubAllEmpty();
+
+        // 测评返回 error ⇒ 仅降级该分段，不抛异常，且不再渲染测评段
+        when(assessments.getMyAssessmentRecords(any()))
+                .thenReturn(AssessmentRecordToolResult.denied("no-identity"));
+        assertThat(assembler.buildSegment(STUDENT)).doesNotContain("[最近测评]");
+
+        // 五个数据源逐一返回 null ⇒ 仅降级对应分段，不抛异常
+        when(assessments.getMyAssessmentRecords(any())).thenReturn(null);
+        when(trend.getMyAssessmentTrend(any())).thenReturn(null);
+        when(appointments.getMyAppointments(any())).thenReturn(null);
+        when(messages.getMyMessages(any())).thenReturn(null);
+        when(wrongQuestions.getMyWrongQuestionSummary(any())).thenReturn(null);
+        assertThat(assembler.buildSegment(STUDENT)).isEmpty();
+
+        // 留言带时间/回复字段 + 超长内容裁剪；错题空样例/超长样例； Appointment 总数大于返回条数
+        when(assessments.getMyAssessmentRecords(any()))
+                .thenReturn(AssessmentRecordToolResult.ok(List.of(new AssessmentRecordView("试卷1", 80, 100)), 5L));
+        when(appointments.getMyAppointments(any()))
+                .thenReturn(AppointmentToolResult.ok(List.of(
+                        new AppointmentToolResult.Item("2026-11-01", "上午", "待审核", "李老师")), 4L));
+        when(messages.getMyMessages(any()))
+                .thenReturn(MessageToolResult.ok(List.of(new MessageToolResult.Item(
+                        "a".repeat(230), true, "r".repeat(230), true,
+                        "2026-11-01 08:00", "2026-11-01 09:00", "李老师")), 3L));
+        when(wrongQuestions.getMyWrongQuestionSummary(any()))
+                .thenReturn(WrongQuestionToolResult.ok(List.of(
+                        new WrongQuestionToolResult.Item("甲", 2, List.of()),
+                        new WrongQuestionToolResult.Item("乙", 5, List.of("短题", "x".repeat(70)))),
+                        2L, 7L));
+
+        String segment = assembler.buildSegment(STUDENT);
+        assertThat(segment)
+                .contains("USER_CONTEXT:", UserContextAssembler.SEGMENT_END)
+                .contains("[最近测评]", "[近期预约（现有状态）]", "[咨询留言", "[错题薄弱点")
+                .contains("2026-11-01 08:00", "2026-11-01 09:00", "李老师")
+                .contains(UserContextAssembler.TEXT_CLIPPED)
+                .doesNotContain("USER_CONTEXT\n");
+        assertThat(segment.codePointCount(0, segment.length()))
+                .isLessThanOrEqualTo(UserContextAssembler.MAX_TOTAL_CODE_POINTS);
+    }
 }
