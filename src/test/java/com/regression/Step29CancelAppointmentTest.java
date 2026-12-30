@@ -111,9 +111,33 @@ class Step29CancelAppointmentTest {
         assertThat(ok.message()).contains("取消预约预览").contains("尚未删除");
         assertThat(countById(pending)).as("预览不得删库").isEqualTo(1);
 
-        assertThat(tools.previewCancelAppointment(approved, student()).success()).isFalse();
-        assertThat(tools.previewCancelAppointment(rejected, student()).success()).isFalse();
-        assertThat(tools.previewCancelAppointment(other, student()).success()).isFalse();
+        // 拒绝分支必须无副作用：不签发凭证、不写草稿、不删除记录
+        PendingAppointmentDraft approvedDraft = new PendingAppointmentDraft();
+        AppointmentPreviewResult approvedResult = tools.previewCancelAppointment(
+                approved, context(STUDENT_1, approvedDraft, null));
+        assertThat(approvedResult.success()).isFalse();
+        assertThat(approvedResult.token()).isNull();
+        assertThat(approvedDraft.issuedToken()).isNull();
+        assertThat(approvedDraft.sessionToken()).isNull();
+        assertThat(countById(approved)).isEqualTo(1);
+
+        PendingAppointmentDraft rejectedDraft = new PendingAppointmentDraft();
+        AppointmentPreviewResult rejectedResult = tools.previewCancelAppointment(
+                rejected, context(STUDENT_1, rejectedDraft, null));
+        assertThat(rejectedResult.success()).isFalse();
+        assertThat(rejectedResult.token()).isNull();
+        assertThat(rejectedDraft.issuedToken()).isNull();
+        assertThat(rejectedDraft.sessionToken()).isNull();
+        assertThat(countById(rejected)).isEqualTo(1);
+
+        PendingAppointmentDraft otherDraft = new PendingAppointmentDraft();
+        AppointmentPreviewResult otherResult = tools.previewCancelAppointment(
+                other, context(STUDENT_1, otherDraft, null));
+        assertThat(otherResult.success()).isFalse();
+        assertThat(otherResult.token()).isNull();
+        assertThat(otherDraft.issuedToken()).isNull();
+        assertThat(otherDraft.sessionToken()).isNull();
+        assertThat(countById(other)).isEqualTo(1);
     }
 
     // ================== C. 预览→确认完整流程 ==================

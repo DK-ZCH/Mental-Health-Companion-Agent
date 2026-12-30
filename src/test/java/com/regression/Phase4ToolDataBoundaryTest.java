@@ -19,10 +19,12 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDate;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -127,12 +129,26 @@ class Phase4ToolDataBoundaryTest {
     }
 
     @Test
-    @DisplayName("D2. ✅ 有留言但未回复 → replyContent 为 null，不是“空结果”")
+    @Transactional
+    @DisplayName("D2. ✅ 有留言但未回复 → replyContent/repliedAt 为 null，不是“空结果”")
     void unansweredMessageIsNotAnEmptyResult() {
+        // 种子数据中 student1 的留言均已回复；事务内补一条最新未回复留言作为夹具
+        jdbcTemplate.update(
+                "INSERT INTO counselor_message (id, counselor_id, student_id, content, sent_at) "
+                        + "VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 1 DAY))",
+                9202, 1, STUDENT_1, "D2-未回复留言");
+
         MessageToolResult result = messageTools.getMyMessages(student(STUDENT_1));
         assertThat(result.total()).isPositive();
         assertThat(result.items()).isNotEmpty();
-        assertThat(result.items().get(0).content()).isNotBlank();
+
+        MessageToolResult.Item first = result.items().get(0);
+        assertThat(first.content()).isEqualTo("D2-未回复留言");
+        assertThat(first.contentTruncated()).isFalse();
+        assertThat(first.replyContent()).isNull();
+        assertThat(first.repliedAt()).isNull();
+        assertThat(first.replyTruncated()).isFalse();
+        assertThat(first.counselorName()).isNotBlank();
     }
 
     // ================== B. 行范围（独立 oracle）==================
@@ -151,13 +167,70 @@ class Phase4ToolDataBoundaryTest {
     }
 
     @Test
-    @DisplayName("B2. 🔴 两个学生的返回集合不相交（同一 Tool 不同身份不得串读）")
+    @Transactional
+    @DisplayName("B2. 🔴 两个学生的 T1/T2/T3 返回记录集合不相交（同一 Tool 不同身份不得串读）")
     void twoStudentsSeeDisjointData() {
-        long s1 = appointmentTools.getMyAppointments(student(STUDENT_1)).total();
-        long s2 = appointmentTools.getMyAppointments(student(STUDENT_2)).total();
+        // 为 student2 造预约/错题夹具，使 T1/T3 也能比较两个非空集合（T2 种子数据两侧均非空）
+        LocalDate student2Date = LocalDate.now().plusDays(60);
+        jdbcTemplate.update(
+                "INSERT INTO counseling_appointment (id, appointment_no, counselor_id, student_id, "
+                        + "appointment_date, time_slot, status, applied_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, NOW())",
+                9600, "B2-T1-STUDENT2", 2, STUDENT_2, java.sql.Date.valueOf(student2Date), 8, 1);
+        jdbcTemplate.update(
+                "INSERT INTO assessment_wrong_question (id, student_id, paper_id, question_id, "
+                        + "student_answer, answered_at) VALUES (?, ?, ?, ?, ?, NOW())",
+                9601, STUDENT_2, 2, 6, "A");
 
-        assertThat(s1).isEqualTo(count("SELECT COUNT(*) FROM counseling_appointment WHERE student_id = ?", STUDENT_1));
-        assertThat(s2).isEqualTo(count("SELECT COUNT(*) FROM counseling_appointment WHERE student_id = ?", STUDENT_2));
+        // T1：两个学生的预约记录集合不相交
+        AppointmentToolResult a1 = appointmentTools.getMyAppointments(student(STUDENT_1));
+        AppointmentToolResult a2 = appointmentTools.getMyAppointments(student(STUDENT_2));
+        assertThat(a1.total()).isEqualTo(count("SELECT COUNT(*) FROM counseling_appointment WHERE student_id = ?", STUDENT_1));
+        assertThat(a2.total()).isEqualTo(count("SELECT COUNT(*) FROM counseling_appointment WHERE student_id = ?", STUDENT_2));
+        Set<String> dates1 = a1.items().stream()
+                .map(AppointmentToolResult.Item::appointmentDate).collect(Collectors.toSet());
+        Set<String> dates2 = a2.items().stream()
+                .map(AppointmentToolResult.Item::appointmentDate).collect(Collectors.toSet());
+        assertThat(dates1).isNotEmpty();
+        assertThat(dates2).contains(student2Date.toString());
+        assertThat(dates1.stream().filter(dates2::contains).toList()).isEmpty();
+
+        // T2：两个学生的留言内容集合与数据库一致且不相交
+        MessageToolResult m1 = messageTools.getMyMessages(student(STUDENT_1));
+        MessageToolResult m2 = messageTools.getMyMessages(student(STUDENT_2));
+        Set<String> contents1 = m1.items().stream()
+                .map(MessageToolResult.Item::content).collect(Collectors.toSet());
+        Set<String> contents2 = m2.items().stream()
+                .map(MessageToolResult.Item::content).collect(Collectors.toSet());
+        assertThat(contents1).containsExactlyInAnyOrderElementsOf(jdbcTemplate.queryForList(
+                "SELECT content FROM counselor_message WHERE student_id = ?", String.class, STUDENT_1));
+        assertThat(contents2).containsExactlyInAnyOrderElementsOf(jdbcTemplate.queryForList(
+                "SELECT content FROM counselor_message WHERE student_id = ?", String.class, STUDENT_2));
+        assertThat(contents1).isNotEmpty();
+        assertThat(contents2).isNotEmpty();
+        assertThat(contents1.stream().filter(contents2::contains).toList()).isEmpty();
+
+        // T3：两个学生的错题试卷分组与题干样例集合不相交
+        WrongQuestionToolResult w1 = wrongQuestionTools.getMyWrongQuestionSummary(student(STUDENT_1));
+        WrongQuestionToolResult w2 = wrongQuestionTools.getMyWrongQuestionSummary(student(STUDENT_2));
+        assertThat(w1.totalWrongQuestions()).isEqualTo(
+                count("SELECT COUNT(*) FROM assessment_wrong_question WHERE student_id = ?", STUDENT_1));
+        assertThat(w2.totalWrongQuestions()).isEqualTo(
+                count("SELECT COUNT(*) FROM assessment_wrong_question WHERE student_id = ?", STUDENT_2));
+        Set<String> papers1 = w1.items().stream()
+                .map(WrongQuestionToolResult.Item::paperName).collect(Collectors.toSet());
+        Set<String> papers2 = w2.items().stream()
+                .map(WrongQuestionToolResult.Item::paperName).collect(Collectors.toSet());
+        assertThat(papers1).isNotEmpty();
+        assertThat(papers2).contains("试卷2");
+        assertThat(papers1.stream().filter(papers2::contains).toList()).isEmpty();
+        Set<String> samples1 = w1.items().stream()
+                .flatMap(item -> item.sampleQuestions().stream()).collect(Collectors.toSet());
+        Set<String> samples2 = w2.items().stream()
+                .flatMap(item -> item.sampleQuestions().stream()).collect(Collectors.toSet());
+        assertThat(samples1).isNotEmpty();
+        assertThat(samples2).isNotEmpty();
+        assertThat(samples1.stream().filter(samples2::contains).toList()).isEmpty();
     }
 
     // ================== E. 截断语义 ==================
