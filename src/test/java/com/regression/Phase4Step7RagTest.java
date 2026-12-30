@@ -418,6 +418,40 @@ class Phase4Step7RagTest {
         assertThat(hits).as("语料正文不得出现阿拉伯数字").isZero();
     }
 
+    // ================== Step 32：空知识库 / 同义漏检（集成增强证据，事务回滚） ==================
+
+    @Test
+    @DisplayName("Step32-KB1. 事务内清空知识文章 → 知识问题端到端不注入 KNOWLEDGE_CONTEXT（回滚恢复 12 篇语料）")
+    void emptyKnowledgeBaseDoesNotInjectContext() throws Exception {
+        jdbcTemplate.update("DELETE FROM knowledge_article");
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM knowledge_article", Integer.class))
+                .as("前置条件：事务内知识库已清空（测试结束后 @Transactional 回滚恢复语料）").isZero();
+
+        chat(tokenA1, "考试焦虑怎么缓解？");
+
+        assertThat(fakeModel.lastUserMessage)
+                .as("空知识库不得注入任何知识段").doesNotContain(CTX_START)
+                .doesNotContain("END_KNOWLEDGE_CONTEXT")
+                .doesNotContain("article_id=")
+                .endsWith("考试焦虑怎么缓解？");
+    }
+
+    @Test
+    @DisplayName("Step32-KB2. 同义表达（L2c 词表零命中）→ 已知漏检，端到端不注入 KNOWLEDGE_CONTEXT")
+    void synonymQueryKnownKeywordMissDoesNotInjectContext() throws Exception {
+        String question = "晚上躺床上翻来覆去，头脑很清醒，怎么才能快点睡着？";
+        assertThat(new com.agent.RagGate().evaluate(question))
+                .as("前置条件：Gate 允许检索（失败原因只在词表零命中，而非 Gate 拦截）")
+                .isEqualTo(com.agent.RagGate.Decision.ALLOW_RAG);
+
+        chat(tokenA1, question);
+
+        assertThat(fakeModel.lastUserMessage)
+                .as("已知词表漏检：不注入知识段，也不伪造命中").doesNotContain(CTX_START)
+                .doesNotContain("article_id=")
+                .endsWith(question);
+    }
+
     // ================== helpers ==================
 
     /** 发送 /agent/chat 并返回响应体字符串 */
