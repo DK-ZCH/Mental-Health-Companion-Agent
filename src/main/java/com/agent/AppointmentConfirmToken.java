@@ -40,6 +40,9 @@ public class AppointmentConfirmToken {
     /** 动作绑定：防止把预约凭证复用到其它写操作 */
     public static final String ACTION_CREATE = "CREATE_APPOINTMENT";
 
+    /** 动作绑定（Step 29）：取消预约凭证，与创建凭证严格隔离 */
+    public static final String ACTION_CANCEL = "CANCEL_APPOINTMENT";
+
     private static final String VERSION = "v1";
     private static final String HMAC_ALG = "HmacSHA256";
     private static final int UID_HASH_LEN = 16;
@@ -104,11 +107,145 @@ public class AppointmentConfirmToken {
     }
 
     /**
-     * 校验凭证。
+     * 签发取消预约凭证（Step 29）。
+     *
+     * <p>与 {@link #issue} 共用同一套 {@code v/act/uid/iat/exp/n} 结构与 HMAC 签名，
+     * 业务字段仅 {@code aid}（预约记录 id），不写 {@code cid/d/s}；
+     * 通过独立 {@code act} 实现与创建凭证的密码学隔离。
+     *
+     * @param userId        当前登录学生（写进 uidHash，不落明文）
+     * @param appointmentId 待取消的预约记录 id
+     */
+    public String issueCancel(int userId, int appointmentId) {
+        long now = Instant.now().getEpochSecond();
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("v", 1);
+        payload.put("act", ACTION_CANCEL);
+        payload.put("uid", uidHash(userId));
+        payload.put("aid", appointmentId);
+        payload.put("iat", now);
+        payload.put("exp", now + ttlSeconds);
+        payload.put("n", nonce());
+
+        String json;
+        try {
+            json = objectMapper.writeValueAsString(payload);
+        } catch (Exception e) {
+            throw new IllegalStateException("confirmation token 签发失败", e);
+        }
+        String body = encode(json.getBytes(StandardCharsets.UTF_8));
+        return VERSION + "." + body + "." + encode(hmac(VERSION + "." + body));
+    }
+
+    /**
+     * 校验凭证（创建预约）。
      *
      * @throws TokenException 任一环节失败（原因只用于日志，不返回给用户）
      */
     public Payload verify(String token, int userId) {
+        JsonNode payload = verifySignedPayload(token);
+        if (!ACTION_CREATE.equals(payload.path("act").asText())) {
+            throw new TokenException("action");
+        }
+        if (!uidHash(userId).equals(payload.path("uid").asText())) {
+            throw new TokenException("user");
+        }
+        long exp = payload.path("exp").asLong(0);
+        if (exp <= Instant.now().getEpochSecond()) {
+            throw new TokenException("expired");
+        }
+
+        try {
+            return new Payload(
+                    payload.path("cid").asInt(),
+                    LocalDate.parse(payload.path("d").asText()),
+                    payload.path("s").asInt());
+        } catch (Exception e) {
+            throw new TokenException("payload");
+        }
+    }
+
+    /**
+     * 校验凭证（取消预约）。
+     *
+     * <p>复用 {@link #verifySignedPayload} 的同一套 HMAC 验签、格式与有效性校验，
+     * 仅动作类型要求 {@link #ACTION_CANCEL}，业务字段读 {@code aid}。
+     *
+     * @throws TokenException 任一环节失败（原因只用于日志，不返回给用户）
+     */
+    public CancelPayload verifyCancel(String token, int userId) {
+        JsonNode payload = verifySignedPayload(token);
+        if (!ACTION_CANCEL.equals(payload.path("act").asText())) {
+            throw new TokenException("action");
+        }
+        if (!uidHash(userId).equals(payload.path("uid").asText())) {
+            throw new TokenException("user");
+        }
+        long exp = payload.path("exp").asLong(0);
+        if (exp <= Instant.now().getEpochSecond()) {
+            throw new TokenException("expired");
+        }
+        int appointmentId = payload.path("aid").asInt(0);
+        if (appointmentId <= 0) {
+            throw new TokenException("payload");
+        }
+        return new CancelPayload(appointmentId);
+    }
+
+    /**
+     * 判断当前用户是否存在有效待确认凭证及其动作类型（Step 29 · Controller System Hint 分流）。
+     *
+     * <p>完整复用 {@link #verifySignedPayload} 与 {@link #verify} / {@link #verifyCancel}
+     * 的全部校验（签名、版本、格式、用户绑定、有效期、载荷完整性），
+     * 区别仅在于接受 {@code ACTION_CREATE} 或 {@code ACTION_CANCEL} 两种合法动作。
+     * 无效、过期、用户不匹配、动作不合法或载荷缺失一律返回 {@code null}，
+     * <b>绝不把异常泄漏到 Controller</b>。
+     *
+     * <p>本方法<b>只</b>用于服务端生成 System Hint，不代替确认 Tool 的二次验签、
+     * 业务状态复检与条件删除。
+     */
+    public String actionOf(String token, int userId) {
+        if (userId <= 0) {
+            return null;
+        }
+        try {
+            JsonNode payload = verifySignedPayload(token);
+            String act = payload.path("act").asText();
+            if (!ACTION_CREATE.equals(act) && !ACTION_CANCEL.equals(act)) {
+                return null;
+            }
+            if (!uidHash(userId).equals(payload.path("uid").asText())) {
+                return null;
+            }
+            long exp = payload.path("exp").asLong(0);
+            if (exp <= Instant.now().getEpochSecond()) {
+                return null;
+            }
+            if (ACTION_CREATE.equals(act)) {
+                // 创建凭证载荷完整性：cid / d / s 可解析
+                payload.path("cid").asInt();
+                LocalDate.parse(payload.path("d").asText());
+                payload.path("s").asInt();
+            } else {
+                if (payload.path("aid").asInt(0) <= 0) {
+                    return null;
+                }
+            }
+            return act;
+        } catch (Exception e) {
+            // 含 TokenException 与任何解析异常：统一视为「无有效凭证」
+            return null;
+        }
+    }
+
+    /**
+     * 验签核心：格式 / 版本 / HMAC 常量时间比较 / JSON 解析。
+     *
+     * <p>{@link #verify} / {@link #verifyCancel} / {@link #actionOf} 共用，
+     * 保证三者签名计算与校验逻辑完全一致，不出现弱化分支。
+     */
+    private JsonNode verifySignedPayload(String token) {
         if (token == null || token.isBlank()) {
             throw new TokenException("empty");
         }
@@ -129,29 +266,8 @@ public class AppointmentConfirmToken {
             throw new TokenException("signature");
         }
 
-        JsonNode payload;
         try {
-            payload = objectMapper.readTree(decode(parts[1]));
-        } catch (Exception e) {
-            throw new TokenException("payload");
-        }
-
-        if (!ACTION_CREATE.equals(payload.path("act").asText())) {
-            throw new TokenException("action");
-        }
-        if (!uidHash(userId).equals(payload.path("uid").asText())) {
-            throw new TokenException("user");
-        }
-        long exp = payload.path("exp").asLong(0);
-        if (exp <= Instant.now().getEpochSecond()) {
-            throw new TokenException("expired");
-        }
-
-        try {
-            return new Payload(
-                    payload.path("cid").asInt(),
-                    LocalDate.parse(payload.path("d").asText()),
-                    payload.path("s").asInt());
+            return objectMapper.readTree(decode(parts[1]));
         } catch (Exception e) {
             throw new TokenException("payload");
         }
@@ -197,6 +313,10 @@ public class AppointmentConfirmToken {
 
     /** 校验通过后从凭证里读出的字段（模型无法改写） */
     public record Payload(int counselorId, LocalDate date, int timeSlot) {
+    }
+
+    /** 取消凭证校验通过后读出的预约 id（模型无法改写） */
+    public record CancelPayload(int appointmentId) {
     }
 
     /** 校验失败（原因只写日志，不返回给用户） */

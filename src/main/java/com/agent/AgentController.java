@@ -94,15 +94,18 @@ public class AgentController {
     private final AgentConversationService agentConversationService;
     private final AgentMessageService agentMessageService;
     private final SafetyResources safetyResources;
+    private final AppointmentConfirmToken appointmentConfirmToken;
 
     public AgentController(AgentService agentService,
                            AgentConversationService agentConversationService,
                            AgentMessageService agentMessageService,
-                           SafetyResources safetyResources) {
+                           SafetyResources safetyResources,
+                           AppointmentConfirmToken appointmentConfirmToken) {
         this.agentService = agentService;
         this.agentConversationService = agentConversationService;
         this.agentMessageService = agentMessageService;
         this.safetyResources = safetyResources;
+        this.appointmentConfirmToken = appointmentConfirmToken;
     }
 
     /**
@@ -139,64 +142,94 @@ public class AgentController {
 
         AgentIdentity identity = new AgentIdentity(userId, userTable);
 
-        // R4-Q5（C）：Session 只负责「跨请求保存编排状态」——
-        //   · 预览产生 token ⇒ 写入草稿；
+        // R4-Q5（C）+ Step 29：Session 只负责「跨请求保存编排状态」——
+        //   · 预览产生 token ⇒ 写入共享草稿对象；
         //   · 任何一次确认尝试 ⇒ 清理草稿（成功/过期/冲突都清）。
         // 它不是授权依据：confirm 仍以签名 token 为准，全部重新验签 + 重新校验。
+        // L2：同一 HttpSession 对象作同步监视器，读取→注入→agentService.chat→消费后清理
+        // 处于同一同步区间；同一 Session 上的两个确认请求串行，第二个读不到已清理的草稿。
         HttpSession session = httpRequest.getSession(true);
-        String pendingToken = (String) session.getAttribute(SESSION_PENDING_APPOINTMENT);
-        PendingAppointmentDraft draft = new PendingAppointmentDraft();
-
-        // Step ⑤：会话生命周期 —— 传了 conversationId 则校验归属，否则创建新会话。
-        // studentId 永远来自登录态；conversationId 是资源 id，不是身份。
-        Long conversationId;
-        if (request.getConversationId() != null) {
-            conversationId = agentConversationService.requireOwned(request.getConversationId(), userId).getId();
-        } else {
-            conversationId = agentConversationService.create(userId, message);
-        }
-
-        java.util.Map<String, Object> extraContext = new java.util.HashMap<>();
-        extraContext.put(AgentIdentity.CTX_PENDING_DRAFT, draft);
-        extraContext.put(AgentIdentity.CTX_CONVERSATION_ID, conversationId);
-        if (pendingToken != null) {
-            extraContext.put(AgentIdentity.CTX_PENDING_TOKEN, pendingToken);
-            // 无状态 Agent 不知道「上一轮留下了草稿」；由服务端在 system prompt 末尾告知（不改用户输入）
-            extraContext.put(AgentIdentity.CTX_SYSTEM_HINT,
-                    "当前会话存在一条【待确认的预约草稿】（5 分钟内有效）。"
-                            + "如果用户表示确认（如「确认」「好的」「可以」「就这样」），"
-                            + "请直接调用 confirmAppointment（无需任何参数），不要重复追问老师/日期/时段。");
-        }
-
-        long startMs = System.currentTimeMillis();
-        try {
-            AgentReply reply = agentService.chat(message, identity, extraContext);
-            if (draft.consumed()) {
-                session.removeAttribute(SESSION_PENDING_APPOINTMENT);
-                logger.info("[AGENT][CONFIRM] 已清理待确认草稿 userId={}", userId);
-            } else if (draft.issuedToken() != null) {
-                session.setAttribute(SESSION_PENDING_APPOINTMENT, draft.issuedToken());
-                logger.info("[AGENT][CONFIRM] 已写入待确认草稿 userId={}", userId);
+        synchronized (session) {
+            Object raw = session.getAttribute(SESSION_PENDING_APPOINTMENT);
+            PendingAppointmentDraft draft;
+            String pendingToken;
+            if (raw instanceof PendingAppointmentDraft shared) {
+                // Step 29：复用真正的共享草稿实例（tryConsume 作用于它）
+                draft = shared;
+                pendingToken = shared.sessionToken();
+            } else if (raw instanceof String legacy) {
+                // 兼容旧 String token 夹具，升级为共享草稿实例
+                draft = new PendingAppointmentDraft(legacy);
+                session.setAttribute(SESSION_PENDING_APPOINTMENT, draft);
+                pendingToken = legacy;
+            } else {
+                draft = new PendingAppointmentDraft();
+                pendingToken = null;
             }
-            // 观测性：只记录长度、耗时与安全触发标记，不记录消息与回答内容（隐私）
-            String answer = reply.answer();
-            logger.info("[AGENT] 对话成功 userId={} msgLen={} answerLen={} safetyTriggered={} elapsed={}ms",
-                    userId, message.length(),
-                    answer == null ? 0 : answer.length(),
-                    reply.safety() != null && reply.safety().triggered(),
-                    System.currentTimeMillis() - startMs);
-            // safety 为结构化标记（前端可忽略）：不影响既有 answer 契约
-            // conversationId：多轮会话必需，前端下次请求带回
-            return R.ok()
-                    .put("answer", answer)
-                    .put("safety", reply.safety())
-                    .put("conversationId", conversationId);
-        } catch (Exception e) {
-            // 只记录长度与异常类型，不记录消息内容与堆栈中的敏感数据
-            logger.error("[AGENT] 对话失败 userId={} msgLen={} elapsed={}ms ex={}",
-                    userId, message.length(), System.currentTimeMillis() - startMs,
-                    e.getClass().getName(), e);
-            return R.error(MSG_UPSTREAM_FAILED);
+
+            // Step ⑤：会话生命周期 —— 传了 conversationId 则校验归属，否则创建新会话。
+            // studentId 永远来自登录态；conversationId 是资源 id，不是身份。
+            Long conversationId;
+            if (request.getConversationId() != null) {
+                conversationId = agentConversationService.requireOwned(request.getConversationId(), userId).getId();
+            } else {
+                conversationId = agentConversationService.create(userId, message);
+            }
+
+            java.util.Map<String, Object> extraContext = new java.util.HashMap<>();
+            extraContext.put(AgentIdentity.CTX_PENDING_DRAFT, draft);
+            extraContext.put(AgentIdentity.CTX_CONVERSATION_ID, conversationId);
+            if (pendingToken != null) {
+                extraContext.put(AgentIdentity.CTX_PENDING_TOKEN, pendingToken);
+                // 无状态 Agent 不知道「上一轮留下了草稿」；由服务端根据有效凭证的 action
+                // 决定 System Hint（模型不参与动作分流）；无效/过期/用户不匹配/动作不合法
+                // ⇒ actionOf 返回 null ⇒ 不注入任何待确认提示。
+                String action = appointmentConfirmToken.actionOf(pendingToken, userId);
+                if (AppointmentConfirmToken.ACTION_CANCEL.equals(action)) {
+                    extraContext.put(AgentIdentity.CTX_SYSTEM_HINT,
+                            "当前会话存在一条【待确认的预约取消草稿】（5 分钟内有效）。"
+                                    + "如果用户明确表示确认取消（如「确认」「好的」「可以」「就这样」），"
+                                    + "请直接调用 confirmCancelAppointment（无需任何参数）；"
+                                    + "若用户改变主意或表示不取消，则不要调用该工具、不要执行删除。");
+                } else if (AppointmentConfirmToken.ACTION_CREATE.equals(action)) {
+                    extraContext.put(AgentIdentity.CTX_SYSTEM_HINT,
+                            "当前会话存在一条【待确认的预约草稿】（5 分钟内有效）。"
+                                    + "如果用户表示确认（如「确认」「好的」「可以」「就这样」），"
+                                    + "请直接调用 confirmAppointment（无需任何参数），不要重复追问老师/日期/时段。");
+                }
+            }
+
+            long startMs = System.currentTimeMillis();
+            try {
+                AgentReply reply = agentService.chat(message, identity, extraContext);
+                if (draft.consumed()) {
+                    session.removeAttribute(SESSION_PENDING_APPOINTMENT);
+                    logger.info("[AGENT][CONFIRM] 已清理待确认草稿 userId={}", userId);
+                } else if (draft.issuedToken() != null) {
+                    // 保存共享草稿对象本身，使后续请求复用同一实例（L1 tryConsume）
+                    session.setAttribute(SESSION_PENDING_APPOINTMENT, draft);
+                    logger.info("[AGENT][CONFIRM] 已写入待确认草稿 userId={}", userId);
+                }
+                // 观测性：只记录长度、耗时与安全触发标记，不记录消息与回答内容（隐私）
+                String answer = reply.answer();
+                logger.info("[AGENT] 对话成功 userId={} msgLen={} answerLen={} safetyTriggered={} elapsed={}ms",
+                        userId, message.length(),
+                        answer == null ? 0 : answer.length(),
+                        reply.safety() != null && reply.safety().triggered(),
+                        System.currentTimeMillis() - startMs);
+                // safety 为结构化标记（前端可忽略）：不影响既有 answer 契约
+                // conversationId：多轮会话必需，前端下次请求带回
+                return R.ok()
+                        .put("answer", answer)
+                        .put("safety", reply.safety())
+                        .put("conversationId", conversationId);
+            } catch (Exception e) {
+                // 只记录长度与异常类型，不记录消息内容与堆栈中的敏感数据
+                logger.error("[AGENT] 对话失败 userId={} msgLen={} elapsed={}ms ex={}",
+                        userId, message.length(), System.currentTimeMillis() - startMs,
+                        e.getClass().getName(), e);
+                return R.error(MSG_UPSTREAM_FAILED);
+            }
         }
     }
 

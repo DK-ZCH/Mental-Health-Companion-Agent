@@ -1,5 +1,6 @@
 package com.agent;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.entity.CounselingAppointmentEntity;
 import com.security.AppointmentStatusPolicy;
@@ -62,5 +63,48 @@ public class AppointmentWriteService {
         entity.setCreatedAt(new java.util.Date());
         appointmentService.save(entity);
         return entity.getId();
+    }
+
+    /**
+     * 条件物理删除一条「待审核」预约（Step 29 / 取消预约）。
+     *
+     * <p><b>为什么返回真实影响行数（int）而不是 boolean</b>：
+     * MyBatis-Plus 的 {@code IService.remove(Wrapper)} 经 {@code SqlHelper.retBool}
+     * 把影响行数压成 boolean，无法区分「影响 1 行」与「影响多行」；
+     * 取消只允许影响恰好 1 行。这里直接取 {@code BaseMapper.delete(Wrapper)} 的
+     * {@code int} 返回值，由调用方断言 {@code rows == 1}：
+     * <ul>
+     *   <li>{@code 1}：取消成功（物理删除，自动释放 {@code uk_counselor_slot} 占槽）；</li>
+     *   <li>{@code 0}：记录不存在、状态已变或已被其他请求处理；</li>
+     *   <li>异常：执行失败，不得返回取消成功。</li>
+     * </ul>
+     *
+     * <p><b>条件即权威</b>：{@code id + student_id + status=1} 一起下推到 DELETE 的 WHERE，
+     * 把归属、状态与删除合为一条原子 SQL，杜绝「查后改」TOCTOU 窗口；
+     * 无「已取消」状态字典，取消 = 物理删除（沿用既有业务语义）。
+     *
+     * @param studentId     <b>必须</b>来自已认证身份，绝不能来自模型
+     * @param appointmentId 待取消的预约记录 id（来自服务端签发的取消凭证）
+     * @return 真实影响行数（预期 0 或 1）
+     */
+    public int cancel(int studentId, int appointmentId) {
+        return appointmentService.getBaseMapper().delete(
+                new LambdaQueryWrapper<CounselingAppointmentEntity>()
+                        .eq(CounselingAppointmentEntity::getId, appointmentId)
+                        .eq(CounselingAppointmentEntity::getStudentId, studentId)
+                        .eq(CounselingAppointmentEntity::getStatus, AppointmentStatusPolicy.STATUS_PENDING));
+    }
+
+    /**
+     * 读取一条「本人 + 待审核」的预约（Step 29 / 取消预览只读校验）。
+     *
+     * <p>只返回同时满足 {@code id + student_id + status=1} 的记录，
+     * 否则返回 {@code null}（不区分「不存在 / 不属于本人 / 已被审核」，避免信息泄露）。
+     */
+    public CounselingAppointmentEntity findOwnedPending(int studentId, int appointmentId) {
+        return appointmentService.getOne(new LambdaQueryWrapper<CounselingAppointmentEntity>()
+                .eq(CounselingAppointmentEntity::getId, appointmentId)
+                .eq(CounselingAppointmentEntity::getStudentId, studentId)
+                .eq(CounselingAppointmentEntity::getStatus, AppointmentStatusPolicy.STATUS_PENDING));
     }
 }

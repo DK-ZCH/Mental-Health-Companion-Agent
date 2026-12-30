@@ -1,5 +1,6 @@
 package com.agent;
 
+import com.entity.CounselingAppointmentEntity;
 import com.entity.CounselorEntity;
 import com.service.CounselorService;
 import org.slf4j.Logger;
@@ -167,6 +168,98 @@ public class AppointmentBookingTools {
                     payload.counselorId(), payload.date(), payload.timeSlot());
             return AppointmentConfirmResult.fail("该时段已被预约，请选择其他时段");
         }
+    }
+
+    // ================== Step 29：受控取消预约（预览 → 确认 → 条件物理删除） ==================
+
+    /**
+     * 生成取消预约预览（<b>不删库</b>）。
+     *
+     * <p>只读校验「本人 + 待审核（status=1）」，签发取消凭证；
+     * 仅「待审核」可取消，已同意（2）/已拒绝（3）不可取消（沿用前端既有口径）。
+     */
+    @Tool(description = "生成取消预约预览。只做校验与摘要，不删除数据库记录。"
+            + "参数：appointmentId（必须是当前用户自己的待审核预约记录编号，不得编造）。"
+            + "仅「待审核」状态的预约可取消，已同意/已拒绝的不可取消。"
+            + "返回预览文本与取消凭证；必须把预约信息完整复述给用户，"
+            + "等用户明确确认后才可调用 confirmCancelAppointment。")
+    public AppointmentPreviewResult previewCancelAppointment(Integer appointmentId, ToolContext toolContext) {
+        AgentIdentity identity = AgentToolGuard.requireStudent(toolContext);
+        if (appointmentId == null || appointmentId <= 0) {
+            return AppointmentPreviewResult.fail("缺少有效的预约记录编号，请先查询我的预约");
+        }
+        CounselingAppointmentEntity entity = writeService.findOwnedPending(identity.userId(), appointmentId);
+        if (entity == null) {
+            return AppointmentPreviewResult.fail("未找到可取消的待审核预约（可能不属于本人或已被审核处理）");
+        }
+
+        String token = tokenService.issueCancel(identity.userId(), appointmentId);
+        PendingAppointmentDraft draft = pendingDraft(toolContext);
+        if (draft != null) {
+            draft.issued(token);
+        }
+
+        CounselorEntity counselor = loadCounselor(entity.getCounselorId());
+        String counselorName = counselor == null ? "咨询师" : counselor.getName();
+        String slotLabel = labels.label(DICT_TIME_SLOT, entity.getTimeSlot());
+        String message = "取消预约预览（尚未删除）\n"
+                + "· 咨询师：" + counselorName + "\n"
+                + "· 日期：" + entity.getAppointmentDate() + "\n"
+                + "· 时段：" + slotLabel + "\n"
+                + "· 状态：待审核\n"
+                + "请确认是否取消该预约，确认后才会删除。";
+
+        logger.info("[AGENT][CANCEL] 生成取消预览 appointmentId={}", appointmentId);
+        return AppointmentPreviewResult.ok(message, token, tokenService.ttlSeconds());
+    }
+
+    /**
+     * 确认取消预约（<b>删除唯一参数只有服务端注入的凭证</b>）。
+     *
+     * <p>验签通过后立即原子消费草稿（L1），再重新查库做条件删除并断言影响行数 == 1（L3）。
+     * 验签失败不消费草稿；验签成功后的业务失败（状态已变/记录不存在/影响行数 0）消费草稿。
+     */
+    @Tool(description = "确认取消预约。无需任何参数：取消凭证由服务端从当前会话的待确认草稿读取。"
+            + "当用户对上一条取消预览表示明确确认（如「确认取消」「确定」「是的」）时，"
+            + "【直接调用本工具】，不要重复追问预约信息。"
+            + "若当前没有待确认的取消草稿，本工具会返回明确提示，你如实转述即可。"
+            + "凭证有效期 5 分钟；重复提交会被拒绝。"
+            + "若返回失败，请如实告知用户原因，不要重复尝试或编造成功。")
+    public AppointmentConfirmResult confirmCancelAppointment(ToolContext toolContext) {
+        AgentIdentity identity = AgentToolGuard.requireStudent(toolContext);
+
+        String confirmationToken = pendingToken(toolContext);
+        if (confirmationToken == null || confirmationToken.isBlank()) {
+            return AppointmentConfirmResult.fail("当前没有待确认的取消预约，请先生成取消预览");
+        }
+
+        AppointmentConfirmToken.CancelPayload payload;
+        try {
+            payload = tokenService.verifyCancel(confirmationToken, identity.userId());
+        } catch (AppointmentConfirmToken.TokenException e) {
+            logger.warn("[AGENT][CANCEL] 取消凭证校验失败 reason={}", e.reason());
+            return AppointmentConfirmResult.fail("取消凭证已失效，请重新生成取消预览");
+        }
+
+        // 验签通过后立即原子消费：至多一个并发请求取得消费权
+        PendingAppointmentDraft draft = pendingDraft(toolContext);
+        if (draft != null && !draft.tryConsume()) {
+            return AppointmentConfirmResult.fail("该取消请求已被处理，请勿重复提交");
+        }
+
+        int appointmentId = payload.appointmentId();
+        // 先读库做可取消性复检（给出明确原因），再条件删除并断言真实影响行数 == 1
+        CounselingAppointmentEntity current = writeService.findOwnedPending(identity.userId(), appointmentId);
+        if (current == null) {
+            return AppointmentConfirmResult.fail("预约已不存在、不属于本人或状态已变化，无法取消");
+        }
+        int rows = writeService.cancel(identity.userId(), appointmentId);
+        if (rows == 1) {
+            logger.info("[AGENT][CANCEL] 取消成功 appointmentId={}", appointmentId);
+            return AppointmentConfirmResult.ok("预约已取消。", appointmentId);
+        }
+        logger.info("[AGENT][CANCEL] 条件删除未命中 rows={} appointmentId={}", rows, appointmentId);
+        return AppointmentConfirmResult.fail("预约已被其他请求处理，无法取消");
     }
 
     /** 预览参数校验；返回 {@code null} 表示通过 */
