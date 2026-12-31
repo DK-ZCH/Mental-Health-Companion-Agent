@@ -50,3 +50,10 @@ src/main/resources/admin/admin/dist/
 # ===== 新前端（Vue 3 + Vite，Step 7）=====
 # Vite 构建产物不入库（新前端从建立之初就不纳管产物；与 Legacy Admin 的历史遗留情况不同）
 frontend/dist/
+
+# ===== 前端 E2E 产物（Step 34 / Playwright）=====
+# 截图、视频、Trace、HTML 报告均为本地调试产物，不进入 Git
+frontend/test-results/
+frontend/playwright-report/
+frontend/blob-report/
+frontend/.playwright/
